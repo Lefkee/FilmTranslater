@@ -1,0 +1,16 @@
+[package]
+name = "dub-worker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dub-core = { path = "../dub-core" }
+dub-adapters = { path = "../dub-adapters" }
+dub-hw = { path = "../dub-hw" }
+dub-media = { path = "../dub-media" }
+dub-net = { path = "../dub-net" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+async-trait.workspace = true

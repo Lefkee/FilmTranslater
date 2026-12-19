@@ -1,0 +1,9 @@
+[package]
+name = "dub-sched"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dub-core = { path = "../dub-core" }
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "dub-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+rusqlite = { workspace = true, default-features = false }

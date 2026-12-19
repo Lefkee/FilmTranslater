@@ -1,0 +1,37 @@
+# Python sidecar bağımlılıkları
+# Temel protokol (server.py) yalnızca standart kütüphane kullanır.
+# Aşağıdakiler isteğe bağlıdır; ilgili motor yalnızca iş gerektiğinde import eder.
+# Eksik bağımlılık/model durumunda motor MODEL_UNAVAILABLE hatası döner.
+
+# ASR (speech-to-text)
+# faster-whisper>=1.0.0
+# whisperx>=3.1.0
+
+# Diarization
+# pyannote.audio>=3.1.0
+# torch>=2.1.0
+
+# Separation
+# demucs>=4.0.0
+# numpy>=1.24.0
+# torch>=2.1.0
+# torchaudio>=2.1.0
+
+# LLM
+# llama-cpp-python>=0.2.0
+# (Ollama için Python paketi gerekmez; localhost:11434 HTTP API kullanılır)
+
+# TTS
+# TTS>=0.22.0  # Coqui XTTS-v2
+
+# Enhance
+# Harici AI bağımlılığı yok; sistemde ffmpeg gerekir (/usr/bin/ffmpeg).
+
+# VideoGen (isteğe bağlı; varsayılan Sinematik FFmpeg ek paket gerektirmez)
+# diffusers>=0.30.0
+# transformers>=4.44.0
+# accelerate>=0.33.0
+# torch>=2.1.0
+
+# Geliştirme/test
+# unittest standart kütüphanedendir.

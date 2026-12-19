@@ -1,0 +1,9 @@
+[package]
+name = "dub-hw"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dub-core = { path = "../dub-core" }
+sysinfo.workspace = true
+tracing.workspace = true

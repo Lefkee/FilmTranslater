@@ -1,0 +1,21 @@
+[package]
+name = "dub-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dub-core = { path = "../dub-core" }
+dub-proto = { path = "../dub-proto" }
+dub-coord = { path = "../dub-coord" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tonic.workspace = true
+prost.workspace = true
+mdns-sd.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+sha2.workspace = true
+hex.workspace = true
+futures.workspace = true
+tokio-stream = "0.1"

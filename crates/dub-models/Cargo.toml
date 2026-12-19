@@ -1,0 +1,17 @@
+[package]
+name = "dub-models"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dub-core = { path = "../dub-core" }
+dub-store = { path = "../dub-store" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+futures.workspace = true

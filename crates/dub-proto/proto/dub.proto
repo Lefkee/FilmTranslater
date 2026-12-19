@@ -1,0 +1,188 @@
+syntax = "proto3";
+
+package dub.v1;
+
+import "google/protobuf/empty.proto";
+
+// Küme içindeki tüm iletişim tek sözleşme üzerinden yapılır.
+// JSON taşıyan alanlar alan tiplerini korur; büyük akışlar chunk'lanır.
+service ClusterService {
+  rpc GetHealth(google.protobuf.Empty) returns (Health);
+  rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
+  rpc HeartbeatStream(stream Heartbeat) returns (stream Command);
+  rpc GetTasks(TaskRequest) returns (TaskList);
+  rpc ClaimTask(ClaimRequest) returns (ClaimResponse);
+  rpc ReportProgress(ProgressReport) returns (google.protobuf.Empty);
+  rpc CompleteTask(TaskResult) returns (google.protobuf.Empty);
+  rpc FailTask(TaskFailure) returns (google.protobuf.Empty);
+  rpc UploadArtifact(stream ArtifactChunk) returns (ArtifactInfo);
+  rpc DownloadArtifact(ArtifactRequest) returns (stream ArtifactChunk);
+  rpc StreamEvents(WatchRequest) returns (stream Event);
+  rpc StreamTelemetry(WatchRequest) returns (stream TelemetryFrame);
+  rpc GetState(google.protobuf.Empty) returns (StateSnapshot);
+  rpc SendCommand(CommandRequest) returns (CommandResponse);
+  rpc PushEvent(Event) returns (google.protobuf.Empty);
+  rpc FetchEvents(FetchRequest) returns (EventBatch);
+}
+
+message Health {
+  string node_id = 1;
+  string role = 2;
+  string version = 3;
+  int64 epoch = 4;
+  string coordinator_address = 5;
+}
+
+message RegisterNodeRequest {
+  string node_id = 1;
+  string name = 2;
+  repeated string capabilities = 3;
+  string address = 4;
+}
+
+message RegisterNodeResponse {
+  bool accepted = 1;
+  string reason = 2;
+  int64 epoch = 3;
+  string coordinator_address = 4;
+}
+
+message Heartbeat {
+  string node_id = 1;
+  string telemetry_json = 2;
+  repeated string active_task_ids = 3;
+  int64 ts_ms = 4;
+  int64 epoch = 5;
+  // task_id -> fencing token; kira yenileme için kullanılır.
+  map<string, int64> active_leases = 6;
+}
+
+message Command {
+  string kind = 1;         // noop, cancel_task, become_worker...
+  string payload_json = 2;
+}
+
+message TaskRequest {
+  string node_id = 1;
+  repeated string capabilities = 2;
+  int32 limit = 3;
+}
+
+message TaskList {
+  repeated TaskMsg tasks = 1;
+}
+
+message ClaimRequest {
+  string task_id = 1;
+  string node_id = 2;
+  int64 fencing_token = 3;
+}
+
+message ClaimResponse {
+  bool granted = 1;
+  string reason = 2;
+}
+
+message TaskMsg {
+  string id = 1;
+  string project_id = 2;
+  string stage = 3;
+  string unit_key = 4;
+  string params_json = 5;
+  repeated string input_artifacts = 6;
+  int64 priority = 7;
+  int64 attempt = 8;
+  int64 min_vram_mb = 9;
+  int64 min_ram_mb = 10;
+}
+
+message ProgressReport {
+  string task_id = 1;
+  string node_id = 2;
+  int64 done_units = 3;
+  int64 total_units = 4;
+  string note = 5;
+  int64 fencing_token = 6;
+}
+
+message TaskResult {
+  string task_id = 1;
+  string node_id = 2;
+  string result_json = 3;
+  repeated ArtifactInfo artifacts = 4;
+  int64 fencing_token = 5;
+}
+
+message TaskFailure {
+  string task_id = 1;
+  string node_id = 2;
+  string error = 3;
+  bool permanent = 4;
+  int64 fencing_token = 5;
+}
+
+message ArtifactInfo {
+  string sha256 = 1;
+  string kind = 2;
+  uint64 size_bytes = 3;
+  string path = 4;
+}
+
+message ArtifactChunk {
+  string sha256 = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  uint64 total_size = 4;
+  string kind = 5;
+}
+
+message ArtifactRequest {
+  string sha256 = 1;
+  uint64 offset = 2;
+}
+
+message WatchRequest {
+  string project_id = 1;   // boş = tümü
+  int64 after_lsn = 2;
+}
+
+message Event {
+  int64 lsn = 1;
+  string project_id = 2;
+  string event_type = 3;
+  string payload_json = 4;
+  int64 ts_ms = 5;
+  string origin_node = 6;
+}
+
+message TelemetryFrame {
+  string node_id = 1;
+  string telemetry_json = 2;
+  int64 ts_ms = 3;
+}
+
+message StateSnapshot {
+  string state_json = 1;
+  int64 epoch = 2;
+  string coordinator_address = 3;
+}
+
+message CommandRequest {
+  string kind = 1;
+  string payload_json = 2;
+}
+
+message CommandResponse {
+  bool ok = 1;
+  string result_json = 2;
+  string error = 3;
+}
+
+message FetchRequest {
+  int64 after_lsn = 1;
+  int32 limit = 2;
+}
+
+message EventBatch {
+  repeated Event events = 1;
+}

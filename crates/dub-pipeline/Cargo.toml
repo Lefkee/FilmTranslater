@@ -1,0 +1,15 @@
+[package]
+name = "dub-pipeline"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dub-core = { path = "../dub-core" }
+dub-store = { path = "../dub-store" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+rusqlite.workspace = true

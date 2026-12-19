@@ -1,0 +1,17 @@
+[package]
+name = "dub-desktop"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dub-adapters = { path = "../../crates/dub-adapters" }
+dub-core = { path = "../../crates/dub-core" }
+dub-coord = { path = "../../crates/dub-coord" }
+dub-hw = { path = "../../crates/dub-hw" }
+dub-models = { path = "../../crates/dub-models" }
+dub-store = { path = "../../crates/dub-store" }
+dubd = { path = "../../crates/dubd" }
+eframe.workspace = true
+egui.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
