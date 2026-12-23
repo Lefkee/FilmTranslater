@@ -135,6 +135,17 @@ impl Database {
         })
     }
 
+    /// Görev parametrelerini ve idempotency anahtarını günceller.
+    pub fn update_task_params(&self, id: TaskId, params: &Value, idempotency_key: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE tasks SET params_json=?2, idempotency_key=?3, updated_at=?4 WHERE id=?1",
+                params![id.to_string(), serde_json::to_string(params)?, idempotency_key, now_ms()],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn set_task_result(&self, id: TaskId, result: &Value) -> Result<()> {
         self.with(|c| {
             c.execute(
@@ -177,6 +188,92 @@ impl Database {
         self.with(|c| {
             c.execute("DELETE FROM tasks WHERE project_id=?1", params![project_id.to_string()])?;
             Ok(())
+        })
+    }
+
+    /// Belirtilen aşamadan sonraki (dahil) görevleri siler; yeniden üretim için kullanılır.
+    pub fn delete_tasks_from_stage(&self, project_id: ProjectId, from_stage: Stage) -> Result<usize> {
+        let order = [
+            Stage::MediaProbe, Stage::Separate, Stage::Asr, Stage::Diarize, Stage::Context,
+            Stage::Translate, Stage::Qc, Stage::Tts, Stage::Enhance, Stage::VideoGen, Stage::SyncMix, Stage::Mux,
+        ];
+        let start = order.iter().position(|s| *s == from_stage).unwrap_or(0);
+        let stages: Vec<&str> = order[start..].iter().map(|s| s.as_str()).collect();
+        self.with(|c| {
+            let placeholders = vec!["?"; stages.len()].join(",");
+            let sql = format!(
+                "DELETE FROM tasks WHERE project_id=?1 AND stage IN ({placeholders})"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let pid = project_id.to_string();
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&pid as &dyn rusqlite::ToSql];
+            for s in &stages {
+                params_vec.push(s);
+            }
+            let n = stmt.execute(rusqlite::params_from_iter(params_vec))?;
+            Ok(n)
+        })
+    }
+
+    /// Aynı idempotency anahtarına sahip eski görevi bulur (tekrar finalizasyonda çoğaltma yapmaz).
+    pub fn find_task_by_idempotency(&self, project_id: ProjectId, key: &str) -> Result<Option<Task>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT * FROM tasks WHERE project_id=?1 AND idempotency_key=?2 LIMIT 1",
+            )?;
+            st.query_row(params![project_id.to_string(), key], row_task).optional().map_err(Into::into)
+        })
+    }
+
+    /// Tanıma çıktılarını (segment/sahne/konuşmacı/karakter/çeviri) temizler.
+    pub fn clear_recognition_data(&self, project_id: ProjectId) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM qc_reviews WHERE translation_id IN (
+                    SELECT t.id FROM translations t JOIN segments s ON s.id=t.segment_id
+                    WHERE s.project_id=?1
+                 )",
+                params![project_id.to_string()],
+            )?;
+            c.execute(
+                "DELETE FROM character_voice_history WHERE character_id IN (
+                    SELECT id FROM characters WHERE project_id=?1
+                 )",
+                params![project_id.to_string()],
+            )?;
+            c.execute("DELETE FROM translations WHERE segment_id IN (SELECT id FROM segments WHERE project_id=?1)", params![project_id.to_string()])?;
+            c.execute("DELETE FROM segments WHERE project_id=?1", params![project_id.to_string()])?;
+            c.execute("DELETE FROM scenes WHERE project_id=?1", params![project_id.to_string()])?;
+            c.execute("DELETE FROM characters WHERE project_id=?1", params![project_id.to_string()])?;
+            c.execute("DELETE FROM speakers WHERE project_id=?1", params![project_id.to_string()])?;
+            Ok(())
+        })
+    }
+
+    /// Eski/bozuk tanıma sonuçlarını tespit eder: segment var ama konuşmacı atanmamış.
+    pub fn projects_needing_recognition_repair(&self) -> Result<Vec<ProjectId>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT s.project_id FROM segments s
+                 WHERE s.speaker_id IS NULL OR s.character_id IS NULL",
+            )?;
+            let rows: Vec<String> = st.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(st);
+            let mut out: Vec<ProjectId> = rows.iter().filter_map(|p| ProjectId::parse(p).ok()).collect();
+            let mut st2 = c.prepare(
+                "SELECT p.id FROM projects p
+                 WHERE EXISTS (SELECT 1 FROM segments s WHERE s.project_id=p.id)
+                   AND NOT EXISTS (SELECT 1 FROM speakers sp WHERE sp.project_id=p.id)",
+            )?;
+            let rows2: Vec<String> = st2.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for p in rows2 {
+                if let Some(id) = ProjectId::parse(&p).ok() {
+                    if !out.contains(&id) { out.push(id); }
+                }
+            }
+            Ok(out)
         })
     }
 

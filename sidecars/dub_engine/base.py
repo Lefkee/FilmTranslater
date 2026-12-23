@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import gc
 from threading import Event
 from typing import Any, Callable
 
@@ -32,6 +33,33 @@ class Engine(ABC):
         """Unload a model from memory."""
         model_id = params.get("model_id")
         return {"unloaded": False, "model_id": model_id, "note": "unload_model desteklenmiyor"}
+
+    def loaded_models(self) -> list[dict[str, Any]]:
+        """Report models currently retained by this sidecar process."""
+        loaded: dict[str, str] = {}
+        for attr, backend in (("_models", "native"), ("_pipelines", "pipeline"), ("_llama_models", "llama.cpp")):
+            items = getattr(self, attr, None)
+            if isinstance(items, dict):
+                try:
+                    model_ids = list(items)
+                except RuntimeError:
+                    model_ids = []
+                loaded.update({str(model_id): backend for model_id in model_ids})
+        return [
+            {"model_id": model_id, "engine": self.name, "backend": backend}
+            for model_id, backend in sorted(loaded.items())
+        ]
+
+    def release_memory(self) -> None:
+        """Collect released model objects and return cached CUDA blocks when possible."""
+        gc.collect()
+        torch = __import__("sys").modules.get("torch")
+        if torch is not None:
+            try:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     @abstractmethod
     def run_job(

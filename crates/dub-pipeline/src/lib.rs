@@ -45,12 +45,20 @@ impl PipelineEngine {
         priority: i64,
         inputs: &[String],
     ) -> Result<Task> {
+        let key = idempotency_key(stage, unit_key, &params, inputs);
+        // Deterministic task id: re-finalization cannot create duplicate task graphs.
+        let digest = Sha256::digest(key.as_bytes());
+        let mut bytes = [0_u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        bytes[6] = (bytes[6] & 0x0f) | 0x50; // UUID v5
+        bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+        let id = TaskId(uuid::Uuid::from_bytes(bytes));
         Ok(Task {
-            id: TaskId::new(),
+            id,
             project_id,
             stage,
             unit_key: unit_key.to_string(),
-            idempotency_key: idempotency_key(stage, unit_key, &params, inputs),
+            idempotency_key: key,
             state: TaskState::Ready,
             priority,
             required_caps: caps.iter().map(|s| s.to_string()).collect(),
@@ -107,19 +115,44 @@ impl PipelineEngine {
             self.add(&asr, &[separate.id])?;
             asr_task_ids.push(asr.id);
         }
-        // Konuşmacı tespiti 4. aşamadır: tüm ASR parçaları tamamlanmadan başlatma.
-        for i in 0..chunks {
-            let start = i * CHUNK_MS;
-            let end = ((i + 1) * CHUNK_MS).min(duration_ms);
-            let unit = format!("chunk:{i}");
-            let diarize = self.make_task(
-                project_id, Stage::Diarize, &unit,
-                json!({"project_id": project_id.to_string(), "chunk": i, "start_ms": start, "end_ms": end}),
-                &["diarize", "gpu"], 90, &[],
-            )?;
-            self.add(&diarize, &asr_task_ids)?;
+        // Konuşmacı tespiti: tek görev olarak tüm ses üzerinde çalışır.
+        // Chunk bazlı çalıştırma, her chunk'ta bağımsız etiket ürettiği için
+        // konuşmacı kimliklerini karıştırıyordu.
+        // Varsayılan olarak token'suz yerel ECAPA ayrıştırma kullanılır. CPU
+        // yeterli olduğu için GPU/VREAM gereksinimi yok; kullanıcı isterse
+        // options.device=auto|cuda ile GPU'ya geçebilir.
+        let mut diarize_params = json!({
+            "project_id": project_id.to_string(),
+            "chunk": 0,
+            "start_ms": 0,
+            "end_ms": duration_ms,
+            "model_id": "local-ecapa-diarize",
+            "options": {"engine": "local", "device": "cpu"},
+        });
+        if let Ok(Some(project)) = self.db.get_project(project_id) {
+            if let Some(n) = project.settings.get("speaker_count").and_then(|v| v.as_i64()) {
+                if n > 0 {
+                    if let Some(obj) = diarize_params.as_object_mut() {
+                        obj.insert("min_speakers".into(), json!(n));
+                        obj.insert("max_speakers".into(), json!(n));
+                    }
+                }
+            } else {
+                if let Some(n) = project.settings.get("min_speakers").and_then(|v| v.as_i64()) {
+                    if n > 0 { diarize_params.as_object_mut().unwrap().insert("min_speakers".into(), json!(n)); }
+                }
+                if let Some(n) = project.settings.get("max_speakers").and_then(|v| v.as_i64()) {
+                    if n > 0 { diarize_params.as_object_mut().unwrap().insert("max_speakers".into(), json!(n)); }
+                }
+            }
         }
-        info!("{project_id} için {} chunk, {} görev oluşturuldu", chunks, chunks * 2 + 2);
+        let diarize = self.make_task(
+            project_id, Stage::Diarize, "project",
+            diarize_params,
+            &["diarize"], 0, &[],
+        )?;
+        self.add(&diarize, &asr_task_ids)?;
+        info!("{project_id} için {} chunk, {} görev oluşturuldu", chunks, chunks + 3);
         Ok(())
     }
 
@@ -137,7 +170,7 @@ impl PipelineEngine {
         let mut diarize_results: Vec<(i64, Value)> = tasks.iter()
             .filter(|t| t.stage == Stage::Diarize && t.state == TaskState::Done)
             .filter_map(|t| {
-                let chunk = t.params.get("chunk")?.as_i64()?;
+                let chunk = t.params.get("chunk").and_then(|v| v.as_i64()).unwrap_or(0);
                 Some((chunk, t.result.clone().unwrap_or(Value::Null)))
             })
             .collect();
@@ -146,6 +179,8 @@ impl PipelineEngine {
         let mut segments: Vec<Segment> = Vec::new();
         let mut speakers: Vec<Speaker> = Vec::new();
         let mut seen_speakers = std::collections::BTreeSet::new();
+        let existing_speakers = self.db.list_speakers(project_id).unwrap_or_default();
+        let diarize_all: Vec<&Value> = diarize_results.iter().map(|(_, r)| r).collect();
         for (chunk, result) in &asr_results {
             let speaker_result = diarize_results.iter().find(|(c, _)| c == chunk).map(|(_, r)| r);
             let segs = result.get("segments").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -158,19 +193,22 @@ impl PipelineEngine {
                     .and_then(|v| serde_json::from_value(Value::Array(v.clone())).ok())
                     .unwrap_or_default();
                 let label = find_speaker_at(speaker_result, start_ms, end_ms)
-                    .map(|l| format!("SPEAKER_{:02}", l));
-                if let Some(l) = &label {
-                    if seen_speakers.insert(l.clone()) {
-                        speakers.push(Speaker {
-                            id: format!("spk-{}", uuid::Uuid::now_v7()),
-                            project_id,
-                            label: l.clone(),
-                            embedding: None,
-                            character_id: None,
-                        });
-                    }
+                    .or_else(|| find_speaker_at_any(&diarize_all, start_ms, end_ms))
+                    .unwrap_or_else(|| "SPEAKER_00".to_string());
+                if seen_speakers.insert(label.clone()) {
+                    let id = existing_speakers.iter()
+                        .find(|sp| sp.label == label)
+                        .map(|sp| sp.id.clone())
+                        .unwrap_or_else(|| format!("spk-{}", uuid::Uuid::now_v7()));
+                    speakers.push(Speaker {
+                        id,
+                        project_id,
+                        label: label.clone(),
+                        embedding: None,
+                        character_id: None,
+                    });
                 }
-                let speaker_id = speakers.iter().find(|sp| sp.label == label.clone().unwrap_or_default())
+                let speaker_id = speakers.iter().find(|sp| sp.label == label)
                     .map(|sp| sp.id.clone());
                 segments.push(Segment {
                     id: format!("seg-{:06}", segments.len()),
@@ -228,17 +266,38 @@ impl PipelineEngine {
         self.db.add_segments(&segments)?;
 
         // Varsayılan karakterler: konuşmacı başına bir karakter (kullanıcı düzenleyebilir/birleştirebilir).
-        for sp in &speakers {
+        const DEFAULT_VOICES: [&str; 6] = [
+            "piper-tr-dfki-medium",
+            "piper-tr-fahrettin-medium",
+            "piper-tr-fettah-medium",
+            "piper-tr-ilkiz-medium",
+            "piper-tr-cem-medium",
+            "piper-tr-antalia-medium",
+        ];
+        const VOICE_SPEEDS: [f64; 6] = [0.92, 1.0, 1.08, 0.96, 1.04, 1.12];
+        let existing_characters = self.db.list_characters(project_id).unwrap_or_default();
+        for (speaker_index, sp) in speakers.iter().enumerate() {
+            let character_id = existing_characters.iter()
+                .find(|c| c.name == sp.label)
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| format!("char-{}", uuid::Uuid::now_v7()));
             let ch = Character {
-                id: format!("char-{}", uuid::Uuid::now_v7()),
+                id: character_id,
                 project_id,
                 name: sp.label.clone(),
                 gender: None,
                 estimated_traits: json!({}),
                 speech_style: None,
                 emotional_tone: None,
-                voice_id: None,
-                voice_params: json!({"speed": 1.0, "pitch": 0.0, "emotion": 0.5}),
+                // A speaker keeps the same voice in every later TTS job.
+                // The coordinator installs these small Piper voices on startup.
+                voice_id: Some(DEFAULT_VOICES[speaker_index % DEFAULT_VOICES.len()].into()),
+                voice_params: json!({
+                    "speed": VOICE_SPEEDS[speaker_index % VOICE_SPEEDS.len()],
+                    "noise_scale": 0.58 + (speaker_index % 3) as f64 * 0.08,
+                    "pitch": 0.0,
+                    "emotion": 0.5
+                }),
                 voice_sample_asset: None,
                 consent_confirmed: false,
                 created_at: now_ms(),
@@ -417,6 +476,16 @@ impl PipelineEngine {
                 let verdict = result.get("verdict").and_then(|v| v.as_str()).unwrap_or("flag");
                 let issues = result.get("issues").cloned().unwrap_or(json!([]));
                 let mode = dub_store::parse_qc(result.get("mode").and_then(|v| v.as_str()).unwrap_or("balanced"));
+                // Otomatik QC düzeltmesini gerçek çeviriye yaz; aksi hâlde
+                // model önerisi yalnızca raporda kalır ve TTS eski metni okur.
+                if verdict == "fixed" {
+                    if let Some(fixed) = result.get("suggested_text").and_then(|v| v.as_str())
+                        .map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        // add_translation_version yeni çeviriyi yazar ve sürüm geçmişini tutar.
+                        self.db.add_translation_version(&t.id, fixed, "model:qc", Some("QC otomatik düzeltmesi"))?;
+                    }
+                }
                 let review = QcReview {
                     id: format!("qc-{}", uuid::Uuid::now_v7()),
                     translation_id: t.id.clone(),
@@ -476,23 +545,62 @@ pub fn hash_text(text: &str) -> String {
     hex::encode(h.finalize())
 }
 
-fn find_speaker_at(result: Option<&Value>, start_ms: i64, end_ms: i64) -> Option<i64> {
+fn speaker_label(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(n) = raw.strip_prefix("SPEAKER_").and_then(|s| s.parse::<i64>().ok()) {
+        return Some(format!("SPEAKER_{n:02}"));
+    }
+    // Pyannote kimi sürümlerde farklı etiket döndürebilir; benzersiz/istikrarlı bir etikete normalize et.
+    let mut h = Sha256::new();
+    h.update(raw.as_bytes());
+    let hex = hex::encode(h.finalize());
+    let short = u16::from_str_radix(&hex[..4], 16).unwrap_or(0) % 100;
+    Some(format!("SPEAKER_{short:02}"))
+}
+
+fn find_speaker_at(result: Option<&Value>, start_ms: i64, end_ms: i64) -> Option<String> {
     let speakers = result?.get("speakers")?.as_array()?;
-    let mut best: Option<(i64, f64)> = None;
+    let mut best: Option<(String, f64)> = None;
     for sp in speakers {
-        let Some(idx) = sp.get("label").and_then(|v| v.as_str())
-            .and_then(|s| s.strip_prefix("SPEAKER_"))
-            .and_then(|s| s.parse::<i64>().ok()) else { continue };
+        let raw = sp.get("label").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(label) = speaker_label(raw) else { continue };
         for seg in sp.get("segments").and_then(|v| v.as_array()).map_or(&Vec::new(), |v| v) {
             let a = seg.get("start_ms").and_then(|v| v.as_i64()).unwrap_or(0);
             let b = seg.get("end_ms").and_then(|v| v.as_i64()).unwrap_or(0);
             let overlap = (end_ms.min(b) - start_ms.max(a)).max(0) as f64;
-            if overlap > 0.0 && best.map(|(_, o)| overlap > o).unwrap_or(true) {
-                best = Some((idx, overlap));
+            if overlap > 0.0 && best.as_ref().map(|(_, o)| overlap > *o).unwrap_or(true) {
+                best = Some((label.clone(), overlap));
             }
         }
     }
-    best.map(|(idx, _)| idx)
+    best.map(|(label, _)| label)
+}
+
+fn find_speaker_at_any(results: &[&Value], start_ms: i64, end_ms: i64) -> Option<String> {
+    let mut best: Option<(String, f64)> = None;
+    for result in results {
+        let Some(label) = find_speaker_at(Some(*result), start_ms, end_ms) else { continue };
+        // find_speaker_at zaten en iyi overlap'i seçti; burada sadece ilk bulunanı değil,
+        // tekrar ölçerek global en iyiyi bul.
+        if let Some(speakers) = result.get("speakers").and_then(|v| v.as_array()) {
+            for sp in speakers {
+                let raw = sp.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                let Some(l) = speaker_label(raw) else { continue };
+                if l != label { continue; }
+                for seg in sp.get("segments").and_then(|v| v.as_array()).map_or(&Vec::new(), |v| v) {
+                    let a = seg.get("start_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let b = seg.get("end_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let overlap = (end_ms.min(b) - start_ms.max(a)).max(0) as f64;
+                    if overlap > 0.0 && best.as_ref().map(|(_, o)| overlap > *o).unwrap_or(true) {
+                        best = Some((label.clone(), overlap));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(label, _)| label)
 }
 
 #[cfg(test)]
@@ -528,7 +636,10 @@ mod tests {
         p.create_media_tasks(id, "/tmp/movie.mkv", 250_000).unwrap();
         let tasks = p.db.list_tasks(Some(id)).unwrap();
         assert_eq!(tasks.iter().filter(|t| t.stage == Stage::Asr).count(), 3);
-        assert_eq!(tasks.iter().filter(|t| t.stage == Stage::Diarize).count(), 3);
+        let diarize: Vec<_> = tasks.iter().filter(|t| t.stage == Stage::Diarize).collect();
+        assert_eq!(diarize.len(), 1);
+        assert_eq!(diarize[0].params.get("start_ms").and_then(|v| v.as_i64()), Some(0));
+        assert_eq!(diarize[0].params.get("end_ms").and_then(|v| v.as_i64()), Some(250_000));
         assert!(tasks.iter().any(|t| t.stage == Stage::Separate));
     }
 
@@ -586,6 +697,38 @@ mod tests {
         p.apply_result(id, Stage::Translate, &seg.id, &json!({"text": "Merhaba"})).unwrap();
         p.apply_result(id, Stage::Qc, &seg.id, &json!({"verdict": "pass", "mode": "auto", "score": 950, "issues": []})).unwrap();
         let tr = db.current_translation(&seg.id).unwrap().unwrap();
+        assert_eq!(tr.status, TranslationStatus::QcPassed);
+    }
+
+    #[test]
+    fn auto_qc_applies_suggested_text() {
+        let db = Arc::new(Database::in_memory().unwrap());
+        let id = project(&db);
+        let p = PipelineEngine { db: db.clone() };
+        p.create_media_tasks(id, "/tmp/movie.mkv", 30_000).unwrap();
+        let tasks = db.list_tasks(Some(id)).unwrap();
+        for t in tasks.iter().filter(|t| t.stage == Stage::Asr || t.stage == Stage::Diarize) {
+            let result = if t.stage == Stage::Asr {
+                json!({"language": "en", "segments": [
+                    {"start_ms": 100, "end_ms": 1000, "text": "Hello", "confidence": 0.9, "words": []}
+                ]})
+            } else {
+                json!({"speakers": [{"label": "SPEAKER_00", "segments": [{"start_ms": 0, "end_ms": 2000}], "embedding": []}]})
+            };
+            db.set_task_result(t.id, &result).unwrap();
+        }
+        p.finalize_recognition(id, &QcMode::Auto).unwrap();
+        let seg = &db.list_segments(id).unwrap()[0];
+        p.apply_result(id, Stage::Translate, &seg.id, &json!({"text": "Merhaba"})).unwrap();
+        p.apply_result(id, Stage::Qc, &seg.id, &json!({
+            "verdict": "fixed",
+            "mode": "auto",
+            "score": 850,
+            "issues": [{"code": "tone", "severity": "minor", "message": "doğal değil"}],
+            "suggested_text": "Selam"
+        })).unwrap();
+        let tr = db.current_translation(&seg.id).unwrap().unwrap();
+        assert_eq!(tr.text, "Selam");
         assert_eq!(tr.status, TranslationStatus::QcPassed);
     }
 

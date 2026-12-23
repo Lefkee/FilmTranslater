@@ -37,6 +37,9 @@ class TTSEngine(Engine):
                 "piper-tr-fahrettin-medium",
                 "piper-tr-dfki-medium",
                 "piper-tr-fettah-medium",
+                "piper-tr-ilkiz-medium",
+                "piper-tr-cem-medium",
+                "piper-tr-antalia-medium",
             ],
             "languages": ["tr", "en", "es", "fr", "de", "it", "pt", "pl", "ru", "ar", "zh-cn", "ja", "ko", "hi"],
             "features": ["voice_clone", "piper_onnx", "speed", "emotion_tag"],
@@ -89,14 +92,21 @@ class TTSEngine(Engine):
                 exc,
             )
         try:
-            tts = TTS(model_id)
+            import torch  # type: ignore
+
+            use_gpu = torch.cuda.is_available()
+        except Exception:
+            use_gpu = False
+        try:
+            tts = TTS(model_id, gpu=use_gpu)
         except Exception as exc:
             raise EngineError(
                 "MODEL_UNAVAILABLE",
-                f"TTS modeli yüklenemedi: {model_id}. Model dosyası indirilmemiş olabilir. ({exc.__class__.__name__}: {exc})",
+                f"TTS modeli yüklenemedi: {model_id} (device={'cuda' if use_gpu else 'cpu'}). "
+                f"Model dosyası indirilmemiş olabilir. ({exc.__class__.__name__}: {exc})",
             )
         self._models[model_id] = ("xtts", tts)
-        return {"loaded": True, "model_id": model_id, "backend": "xtts"}
+        return {"loaded": True, "model_id": model_id, "backend": "xtts", "device": "cuda" if use_gpu else "cpu"}
 
     def unload_model(self, params: dict[str, Any]) -> dict[str, Any]:
         model_id = params.get("model_id")
@@ -142,8 +152,17 @@ class TTSEngine(Engine):
 
         try:
             if backend == "piper":
+                from piper.config import SynthesisConfig  # type: ignore
+
+                speed = max(0.65, min(1.4, speed))
+                synth_config = SynthesisConfig(
+                    length_scale=1.0 / speed,
+                    noise_scale=float(params.get("noise_scale", 0.667)),
+                    noise_w_scale=float(params.get("noise_w_scale", 0.8)),
+                    sentence_silence=float(params.get("sentence_silence", 0.0)),
+                )
                 with wave.open(str(out), "wb") as wf:
-                    model.synthesize(text, wf)
+                    model.synthesize_wav(text, wf, syn_config=synth_config)
             else:
                 kwargs: dict[str, Any] = {
                     "text": text,

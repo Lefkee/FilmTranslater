@@ -180,7 +180,6 @@ enum RemediationAction {
     DownloadCatalogModel {
         model_id: String,
     },
-    OpenModelsPage,
 }
 
 #[derive(Clone, Debug)]
@@ -281,6 +280,7 @@ pub struct DubApp {
     page: Page,
     page_anim_start: Instant,
     state: Value,
+    loaded_models: Vec<Value>,
     last_refresh: Instant,
     status_msg: Option<(String, bool)>,
     status_msg_last: Option<(String, bool)>,
@@ -304,9 +304,11 @@ pub struct DubApp {
     new_source_lang: String,
     new_target_lang: String,
     new_qc_mode: QcMode,
+    new_speaker_count: i32,
     picked_file_slot: Arc<Mutex<Option<Result<String, String>>>>,
     // Kayıtlı İşlemler
     saved_loaded_pid: Option<String>,
+    rerun_speaker_count: i32,
     saved_title: String,
     saved_source_lang: String,
     saved_target_lang: String,
@@ -349,7 +351,16 @@ impl DubApp {
         let data_dir = std::env::var("DUBSTUDIO_DATA_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(".dubstudio"));
-        let sidecars_dir = PathBuf::from("sidecars");
+        let sidecars_dir = {
+            let local = PathBuf::from("sidecars");
+            let beside_exe = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("sidecars")));
+            [local, beside_exe.unwrap_or_default()]
+                .into_iter()
+                .find(|p| p.join("asr").join("main.py").is_file())
+                .unwrap_or_else(|| PathBuf::from("sidecars"))
+        };
         let mut cfg = DaemonConfig::single_node(data_dir, sidecars_dir);
         cfg.bind_addr = "127.0.0.1:0".into();
         cfg.advertise_addr = "127.0.0.1:0".into();
@@ -370,12 +381,13 @@ impl DubApp {
             page: Page::Dashboard,
             page_anim_start: Instant::now() - Duration::from_secs(1),
             state,
+            loaded_models: Vec::new(),
             last_refresh: Instant::now(),
             status_msg: None,
             status_msg_last: None,
             status_msg_since: Instant::now(),
             video_scenario: String::new(),
-            video_model_id: "videogen-diffusers-sdxl-turbo".into(),
+            video_model_id: "videogen-cinematic-ffmpeg".into(),
             video_width: 1280,
             video_height: 720,
             video_duration_seconds: 30,
@@ -391,8 +403,10 @@ impl DubApp {
             new_source_lang: "auto".into(),
             new_target_lang: "tr".into(),
             new_qc_mode: QcMode::Balanced,
+            new_speaker_count: 0,
             picked_file_slot: Arc::new(Mutex::new(None)),
             saved_loaded_pid: None,
+            rerun_speaker_count: 0,
             saved_title: String::new(),
             saved_source_lang: "auto".into(),
             saved_target_lang: "tr".into(),
@@ -430,6 +444,9 @@ impl DubApp {
         if self.page != next {
             self.page = next;
             self.page_anim_start = Instant::now();
+            if next == Page::Models {
+                self.last_refresh = Instant::now() - Duration::from_secs(2);
+            }
         }
     }
 
@@ -450,6 +467,9 @@ impl DubApp {
     fn refresh(&mut self) {
         if let Ok(s) = self.handle.coord.state_json() {
             self.state = s;
+        }
+        if self.page == Page::Models {
+            self.loaded_models = self.rt.block_on(self.handle.sidecars.loaded_models());
         }
         if self.selected_project_id.is_none() {
             self.selected_project_id = self.state["projects"]
@@ -939,15 +959,6 @@ impl DubApp {
                     permission_prompt: format!("'{mid}' modelini yerel model deposuna indirip görevi yeniden denememi onaylıyor musunuz?"),
                     action_label: "İzin Ver, Modeli İndir ve Yeniden Dene".into(),
                     action: RemediationAction::DownloadCatalogModel { model_id: mid },
-                })
-            } else if low.contains("ollama") || low.contains("model_unavailable") {
-                Some(RemediationOffer {
-                    key: format!("models_help_{stage}"),
-                    title: format!("'{stage}' aşaması için model/motor seçimi gerekiyor"),
-                    description: err.to_string(),
-                    permission_prompt: "AI Modelleri sayfasını açıp alternatif bir model (ör. Piper Türkçe ses veya yerel LLM) atayabilirsiniz.".into(),
-                    action_label: "AI Modellerini Aç".into(),
-                    action: RemediationAction::OpenModelsPage,
                 })
             } else {
                 None
@@ -1596,6 +1607,16 @@ impl DubApp {
                             ui.add(egui::Label::new(RichText::new(qc_hint).size(12.0).color(p.label_2)).wrap());
                         });
                         ui.end_row();
+
+                        ui.label(RichText::new("Konuşmacı sayısı").strong().color(p.label));
+                        ui.vertical(|ui| {
+                            ui.add(egui::DragValue::new(&mut self.new_speaker_count).range(0..=20).speed(1));
+                            ui.add(
+                                egui::Label::new(RichText::new("0 = otomatik algıla. Konuşmacı sayısını biliyorsanız sabitleyin; ayrıştırma tüm filmde tek seferde çalışır.")
+                                    .size(12.0).color(p.label_2)).wrap(),
+                            );
+                        });
+                        ui.end_row();
                     });
             }
 
@@ -1614,7 +1635,15 @@ impl DubApp {
                         &self.new_target_lang,
                         self.new_qc_mode.clone(),
                     ) {
-                        Ok(project) => {
+                        Ok(mut project) => {
+                            if self.new_speaker_count > 0 {
+                                if !project.settings.is_object() { project.settings = json!({}); }
+                                project.settings.as_object_mut().unwrap()
+                                    .insert("speaker_count".into(), json!(self.new_speaker_count));
+                                if let Err(e) = self.handle.coord.db.update_project(&project) {
+                                    self.status_msg = Some((format!("Konuşmacı sayısı kaydedilemedi: {e}"), true));
+                                }
+                            }
                             let media = self.new_media_path.trim().to_string();
                             if !media.is_empty() {
                                 let path = PathBuf::from(&media);
@@ -1765,9 +1794,6 @@ impl DubApp {
                                     RemediationAction::DownloadCatalogModel { model_id } => {
                                         self.start_model_download(model_id, Some(pid.clone()));
                                     }
-                                    RemediationAction::OpenModelsPage => {
-                                        self.set_page(Page::Models);
-                                    }
                                 }
                             }
                             if theme::secondary_button(ui, p, "Şimdilik Kurma").clicked() {
@@ -1849,6 +1875,11 @@ impl DubApp {
                     let previous_failed = previous_row["failed_units"].as_i64().unwrap_or(0);
                     Some(previous_failed > 0 || previous_done < previous_total)
                 }).unwrap_or(false);
+
+                if !skipped && failed == 0 && total > 0 && done >= total {
+                    ui.label(RichText::new(stage_label(*st)).size(12.5).strong().color(p.label_2));
+                    continue;
+                }
 
                 let (st_text, st_icon, st_color) = if skipped {
                     ("Atlandı", IconKind::Play, p.label_2)
@@ -2206,16 +2237,33 @@ impl DubApp {
             ui.horizontal_wrapped(|ui| {
                 for (st_key, st_btn) in [
                     ("separate", "2. Ayrıştırmadan"),
+                    ("diarize", "4. Konuşmacı Tespitinden"),
                     ("translate", "6. Çeviriden"),
                     ("qc", "7. Kalite Kontrolden"),
                     ("tts", "8. Seslendirmeden"),
                     ("sync_mix", "10. Miks/Video'dan"),
                 ] {
                     if theme::secondary_button(ui, p, st_btn).clicked() {
-                        self.run_cmd("rerun_from_stage", json!({"project_id": pid, "stage": st_key}));
+                        if st_key == "diarize" {
+                            self.run_cmd("rerun_diarization", json!({
+                                "project_id": pid,
+                                "speaker_count": self.rerun_speaker_count,
+                            }));
+                        } else {
+                            self.run_cmd("rerun_from_stage", json!({"project_id": pid, "stage": st_key}));
+                        }
                         self.set_page(Page::Progress);
                     }
                 }
+            });
+            ui.add_space(SPACE_XS);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Konuşmacı sayısı").size(12.5).color(p.label_2));
+                ui.add(egui::DragValue::new(&mut self.rerun_speaker_count).range(0..=20).speed(1));
+                ui.add(
+                    egui::Label::new(RichText::new("0 = otomatik. Bu sayıyı değiştirip '4. Konuşmacı Tespitinden' düğmesine basın.")
+                        .size(11.5).color(p.label_2)).wrap(),
+                );
             });
         });
     }
@@ -2399,7 +2447,7 @@ impl DubApp {
             ui,
             p,
             "Karakter Yönetimi",
-            "Her karakter için Türkçe ses profili, ton ve açık kullanım izni",
+            "Her tespit edilen konuşmacıya ayrı Türkçe ses profili, ton ve açık kullanım izni",
         );
         let Some(entry) = self.active_project().cloned() else {
             if theme::empty_state(
@@ -2435,7 +2483,7 @@ impl DubApp {
             let voice_buf = self
                 .char_voice_drafts
                 .entry(cid.clone())
-                .or_insert_with(|| ch["voice_id"].as_str().unwrap_or("xtts-v2").to_string())
+                .or_insert_with(|| ch["voice_id"].as_str().unwrap_or("piper-tr-dfki-medium").to_string())
                 .clone();
             let gender_buf = self
                 .char_gender_drafts
@@ -2720,10 +2768,53 @@ impl DubApp {
             ui,
             p,
             "AI Modelleri",
-            "Ek yapay zekâ ve Türkçe seslendirme (TTS) modellerini indirin, yönetin veya özel model ekleyin",
+            "Uygulama kurulu uyumlu modeli otomatik seçer; Türkçe ses modelleri konuşmacılara ayrı atanır",
         );
 
         self.ui_active_bg_job_card(ui, p);
+
+        let mut unload_model_req: Option<(EngineCapability, String)> = None;
+        theme::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Bellekteki Modeller").size(14.5).strong().color(p.label));
+            ui.add_space(SPACE_XS);
+            if self.loaded_models.is_empty() {
+                ui.label(RichText::new("Şu anda bellekte yüklü model yok.").size(12.5).color(p.label_2));
+            } else {
+                for loaded in &self.loaded_models {
+                    let model_id = loaded["model_id"].as_str().unwrap_or("Bilinmeyen model");
+                    let engine = loaded["engine"].as_str().unwrap_or("");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(model_id).size(12.5).strong().color(p.label));
+                        ui.label(RichText::new(engine).size(11.5).color(p.label_2));
+                        if theme::secondary_button(ui, p, "Bellekten Çıkar").clicked() {
+                            let cap = match engine {
+                                "asr" => Some(EngineCapability::Asr),
+                                "diarize" => Some(EngineCapability::Diarize),
+                                "separate" => Some(EngineCapability::Separate),
+                                "llm" => Some(EngineCapability::Llm),
+                                "tts" => Some(EngineCapability::Tts),
+                                "enhance" => Some(EngineCapability::Enhance),
+                                "videogen" => Some(EngineCapability::VideoGen),
+                                _ => None,
+                            };
+                            if let Some(cap) = cap {
+                                unload_model_req = Some((cap, model_id.to_string()));
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        if let Some((cap, model_id)) = unload_model_req {
+            match self.rt.block_on(self.handle.sidecars.unload_model(cap, &model_id)) {
+                Ok(true) => self.status_msg = Some((format!("'{model_id}' bellekten çıkarıldı."), false)),
+                Ok(false) => self.status_msg = Some((format!("'{model_id}' bellekte bulunamadı."), true)),
+                Err(error) => self.status_msg = Some((format!("Model bellekten çıkarılamadı: {error}"), true)),
+            }
+            self.refresh();
+        }
+        ui.add_space(SPACE_MD);
 
         let nodes = self.state["nodes"].as_array().cloned().unwrap_or_default();
         let active_node_id = self
@@ -2989,9 +3080,6 @@ impl DubApp {
                     }
                     if is_installed && has_url && theme::destructive_button(ui, p, "Dosyayı Kaldır").clicked() {
                         remove_req = Some(mid.clone());
-                    }
-                    if !is_assigned && theme::secondary_button(ui, p, "Varsayılan Yap").clicked() {
-                        assign_req = Some((cap.clone(), mid.clone()));
                     }
                     if cap == "llm" && !is_qc_assigned && theme::secondary_button(ui, p, "QC Modeli Yap").clicked() {
                         assign_req = Some(("qc".into(), mid.clone()));
@@ -3442,9 +3530,12 @@ impl eframe::App for DubApp {
             .map(|arr| arr.iter().any(|p| p["project"]["status"] == "processing"))
             .unwrap_or(false);
         let refresh_every = if any_processing {
-            Duration::from_millis(500)
+            // state_json loads every project's segments, translations and tasks.
+            // Keep processing progress visible while avoiding a full database
+            // snapshot twice a second during long translation jobs.
+            Duration::from_secs(2)
         } else {
-            Duration::from_secs(1)
+            Duration::from_secs(5)
         };
         if self.last_refresh.elapsed() >= refresh_every {
             self.refresh();
@@ -3454,9 +3545,9 @@ impl eframe::App for DubApp {
         ui.ctx().request_repaint_after(if bg_running {
             Duration::from_millis(120)
         } else if any_processing {
-            Duration::from_millis(500)
+            Duration::from_secs(2)
         } else {
-            Duration::from_secs(1)
+            Duration::from_secs(5)
         });
 
         let anim_t = if self.reduce_motion {

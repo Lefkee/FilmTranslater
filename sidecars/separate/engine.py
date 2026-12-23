@@ -181,7 +181,7 @@ def _run_demucs_with_progress(
 
 class SeparateEngine(Engine):
     name = "separate"
-    version = "1.0"
+    version = "1.1"
 
     def capabilities(self) -> dict[str, Any]:
         return {
@@ -192,12 +192,73 @@ class SeparateEngine(Engine):
             "features": ["dialogue_background_split", "ffmpeg_normalize"],
         }
 
-    def run_job(self, params: dict[str, Any], progress_cb: ProgressCallback, cancel_event: Event) -> dict[str, Any]:
+    @staticmethod
+    def _model_name(model_id: str | None) -> str:
+        """Katalog kimliklerini Demucs'in gerçek model adlarına çevirir."""
+        name = (model_id or "htdemucs").strip()
+        if name.startswith("demucs-"):
+            name = name[len("demucs-"):]
+        name = {"htdemucs-ft": "htdemucs_ft", "mdx": "mdx_extra"}.get(name, name)
+        if name not in {"htdemucs", "htdemucs_ft", "mdx_extra"}:
+            name = "htdemucs"
+        return name
+
+    @staticmethod
+    def _cuda_available() -> bool:
+        """Demucs'in kullanabileceği gerçek bir CUDA aygıtı var mı?"""
+        try:
+            import torch  # type: ignore
+            return bool(torch.cuda.is_available())
+        except Exception:
+            return False
+
+    def _use_original_audio(
+        self,
+        inp: Path,
+        out: Path,
+        input_duration_ms: int,
+        progress_cb: ProgressCallback,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Ayrıştırma yapılamıyorsa hattı bozmadan orijinal sesi diyalog olarak kullan."""
+        dialogue_wav = out / "dialogue.wav"
+        background_wav = out / "background.wav"
+        sr = _probe_sample_rate(inp)
+        total = max(1, input_duration_ms)
+        progress_cb({
+            "done_units": 0,
+            "total_units": total,
+            "note": f"{reason}; orijinal ses kullanılacak",
+        })
+        _run([
+            "ffmpeg", "-y", "-i", str(inp), "-ac", "2", "-ar", str(sr),
+            "-c:a", "pcm_s16le", str(dialogue_wav),
+        ])
+        _run([
+            "ffmpeg", "-y", "-f", "lavfi", "-i", f"anullsrc=r={sr}:cl=stereo",
+            "-t", f"{total / 1000:.3f}", "-c:a", "pcm_s16le", str(background_wav),
+        ])
+        progress_cb({
+            "done_units": total,
+            "total_units": total,
+            "note": "Ayrıştırma atlandı; orijinal ses diyalog, arka plan sessiz",
+        })
+        return {
+            "dialogue_path": str(dialogue_wav),
+            "background_path": str(background_wav),
+            "sample_rate": sr,
+            "duration_ms": input_duration_ms,
+            "note": reason,
+        }
+
+    def run_job(
+        self,
+        params: dict[str, Any],
+        progress_cb: ProgressCallback,
+        cancel_event: Event,
+    ) -> dict[str, Any]:
         audio_path = params.get("audio_path")
         out_dir = params.get("out_dir") or params.get("output_dir")
-        model_id = params.get("model_id") or "htdemucs"
-        if model_id == "demucs-htdemucs":
-            model_id = "htdemucs"
         if not audio_path:
             raise EngineError("BAD_REQUEST", "audio_path gerekli.")
         if not out_dir:
@@ -206,88 +267,111 @@ class SeparateEngine(Engine):
         inp = Path(audio_path)
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
-        if not inp.exists():
+        if not inp.is_file():
             raise EngineError("BAD_REQUEST", f"Ses dosyası bulunamadı: {inp}")
-
-        try:
-            import demucs.separate  # type: ignore
-        except Exception as exc:
-            raise missing_import_error(
-                "Ayrıştırma modeli",
-                "demucs",
-                "demucs kurulu değil",
-                model_id,
-                exc,
-            )
 
         if shutil.which("ffmpeg") is None:
             raise EngineError("MODEL_UNAVAILABLE", "ffmpeg bulunamadı; ayrıştırma çıktısı normalize edilemiyor.")
 
         input_duration_ms = _probe_duration_ms(inp)
+        model_name = self._model_name(params.get("model_id"))
+
+        reasons: list[str] = []
+        try:
+            import demucs.separate  # type: ignore
+        except Exception as exc:
+            reasons.append(f"Demucs kurulu değil ({exc.__class__.__name__})")
+        if not reasons and not self._cuda_available():
+            reasons.append("Demucs için kullanılabilir CUDA/GPU yok (sürücü PyTorch ile uyuşmuyor)")
+        if reasons:
+            return self._use_original_audio(inp, out, input_duration_ms, progress_cb, "; ".join(reasons))
+
         if input_duration_ms > 0:
             progress_cb({
                 "done_units": 0,
                 "total_units": input_duration_ms,
-                "note": f"Demucs ayrıştırma hazırlanıyor (00:00 / {_fmt_ms(input_duration_ms)})",
+                "note": f"Demucs ayrıştırma hazırlanıyor ({model_name}, 00:00 / {_fmt_ms(input_duration_ms)})",
             })
         else:
             progress_cb({"done_units": 0, "total_units": 100, "note": "Demucs ayrıştırma başlıyor"})
+
         tmp_out = out / "_demucs"
         tmp_out.mkdir(parents=True, exist_ok=True)
-        cmd = [sys.executable, "-m", "demucs.separate", "-n", model_id, "-o", str(tmp_out), str(inp)]
-        rc, tail = _run_demucs_with_progress(cmd, input_duration_ms, progress_cb, cancel_event)
-        if cancel_event.is_set():
-            return {"cancelled": True}
-        if rc != 0:
-            raise EngineError("SEPARATION_FAILED", f"Demucs ayrıştırma başarısız: {tail or 'bilinmeyen hata'}")
+        cmd = [sys.executable, "-m", "demucs.separate", "-n", model_name, "-o", str(tmp_out), str(inp)]
+        try:
+            rc, tail = _run_demucs_with_progress(cmd, input_duration_ms, progress_cb, cancel_event)
+            if cancel_event.is_set():
+                return {"cancelled": True}
+            if rc != 0:
+                raise EngineError("SEPARATION_FAILED", f"Demucs ayrıştırma başarısız: {tail or 'bilinmeyen hata'}")
 
-        # demucs output layout: <tmp_out>/<model>/<trackname>/{vocals,drums,bass,other}.wav
-        track = inp.stem
-        base = tmp_out / model_id / track
-        vocals = base / "vocals.wav"
-        other = base / "other.wav"
-        drums = base / "drums.wav"
-        bass = base / "bass.wav"
-        if not vocals.exists():
-            raise EngineError("SEPARATION_FAILED", "Demucs çıktısında vocals.wav bulunamadı.")
+            # demucs output: <tmp_out>/<model>/<track>/{vocals,drums,bass,other}.wav
+            base = tmp_out / model_name / inp.stem
+            vocals = base / "vocals.wav"
+            other = base / "other.wav"
+            drums = base / "drums.wav"
+            bass = base / "bass.wav"
+            if not vocals.is_file():
+                raise EngineError("SEPARATION_FAILED", "Demucs çıktısında vocals.wav bulunamadı.")
 
-        if input_duration_ms > 0:
-            progress_cb({
-                "done_units": input_duration_ms,
-                "total_units": input_duration_ms,
-                "note": "Arka plan ve diyalog kanalları normalize ediliyor",
-            })
-        else:
-            progress_cb({"done_units": 90, "total_units": 100, "note": "Arka plan miksleniyor"})
-        dialogue_wav = out / "dialogue.wav"
-        background_wav = out / "background.wav"
-
-        # Normalize dialogue to wav pcm_s16le
-        _run(["ffmpeg", "-y", "-i", str(vocals), "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", str(dialogue_wav)])
-        if cancel_event.is_set():
-            return {"cancelled": True}
-
-        # Mix non-vocal stems into background. If missing, create silence from vocals length.
-        present = [p for p in [drums, bass, other] if p.exists()]
-        if present:
-            if len(present) == 1:
-                _run(["ffmpeg", "-y", "-i", str(present[0]), "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", str(background_wav)])
+            if input_duration_ms > 0:
+                progress_cb({
+                    "done_units": input_duration_ms,
+                    "total_units": input_duration_ms,
+                    "note": "Arka plan ve diyalog kanalları normalize ediliyor",
+                })
             else:
+                progress_cb({"done_units": 90, "total_units": 100, "note": "Arka plan miksleniyor"})
+
+            dialogue_wav = out / "dialogue.wav"
+            background_wav = out / "background.wav"
+            _run([
+                "ffmpeg", "-y", "-i", str(vocals), "-ac", "2", "-ar", "44100",
+                "-c:a", "pcm_s16le", str(dialogue_wav),
+            ])
+            if cancel_event.is_set():
+                return {"cancelled": True}
+
+            present = [p for p in [drums, bass, other] if p.is_file()]
+            if len(present) == 1:
+                _run([
+                    "ffmpeg", "-y", "-i", str(present[0]), "-ac", "2", "-ar", "44100",
+                    "-c:a", "pcm_s16le", str(background_wav),
+                ])
+            elif present:
                 inputs: list[str] = []
                 for p in present:
                     inputs += ["-i", str(p)]
-                amix = f"amix=inputs={len(present)}:normalize=0"
-                _run(["ffmpeg", "-y", *inputs, "-filter_complex", amix, "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", str(background_wav)])
-        else:
-            _run(["ffmpeg", "-y", "-i", str(vocals), "-af", "volume=0", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", str(background_wav)])
+                _run([
+                    "ffmpeg", "-y", *inputs,
+                    "-filter_complex", f"amix=inputs={len(present)}:normalize=0",
+                    "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", str(background_wav),
+                ])
+            else:
+                _run([
+                    "ffmpeg", "-y", "-i", str(vocals), "-af", "volume=0", "-ac", "2",
+                    "-ar", "44100", "-c:a", "pcm_s16le", str(background_wav),
+                ])
 
-        duration_ms = _probe_duration_ms(dialogue_wav)
-        sample_rate = _probe_sample_rate(dialogue_wav)
-        final_total = duration_ms or input_duration_ms or 100
-        progress_cb({"done_units": final_total, "total_units": final_total, "note": "Ayrıştırma tamamlandı"})
-        return {
-            "dialogue_wav": str(dialogue_wav),
-            "background_wav": str(background_wav),
-            "sample_rate": sample_rate,
-            "duration_ms": duration_ms,
-        }
+            duration_ms = _probe_duration_ms(dialogue_wav)
+            sample_rate = _probe_sample_rate(dialogue_wav)
+            final_total = duration_ms or input_duration_ms or 100
+            progress_cb({
+                "done_units": final_total,
+                "total_units": final_total,
+                "note": "Ayrıştırma tamamlandı",
+            })
+            return {
+                "dialogue_path": str(dialogue_wav),
+                "background_path": str(background_wav),
+                "sample_rate": sample_rate,
+                "duration_ms": duration_ms,
+                "note": f"Demucs ({model_name}) ile ayrıştırıldı",
+            }
+        except Exception as exc:
+            if cancel_event.is_set():
+                return {"cancelled": True}
+            return self._use_original_audio(
+                inp, out, input_duration_ms, progress_cb,
+                f"Demucs ayrıştırma hatası: {str(exc)[:300]}",
+            )

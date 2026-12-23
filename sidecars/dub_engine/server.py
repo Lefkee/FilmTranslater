@@ -105,7 +105,13 @@ class EngineServer:
                 send({"id": req_id, "ok": True, "result": self.engine.load_model(params)})
                 return
             if method == "unload_model":
-                send({"id": req_id, "ok": True, "result": self.engine.unload_model(params)})
+                result = self.engine.unload_model(params)
+                if result.get("unloaded"):
+                    self.engine.release_memory()
+                send({"id": req_id, "ok": True, "result": result})
+                return
+            if method == "loaded_models":
+                send({"id": req_id, "ok": True, "result": self.engine.loaded_models()})
                 return
             if method == "cancel":
                 send({"id": req_id, "ok": True, "result": self._cancel(params)})

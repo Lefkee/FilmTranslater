@@ -3,14 +3,16 @@
 use async_trait::async_trait;
 use dub_adapters::{AdapterExecutor, JobExecutor, SidecarManager};
 use dub_coord::Coordinator;
-use dub_core::{now_ms, CoreError, Node, NodeId, Result, TaskId, TaskProgress, Telemetry};
+use dub_core::{CoreError, Node, NodeId, Result, Stage, TaskId, TaskProgress, Telemetry, now_ms};
 use dub_hw::{HardwareProbe, SystemProbe};
 use dub_models::ModelManager;
-use dub_net::{authenticated_service, ArtifactRef, ClusterRpc, CoordinatorApi, Discovery, GrpcCoordinator};
+use dub_net::{
+    ArtifactRef, ClusterRpc, CoordinatorApi, Discovery, GrpcCoordinator, authenticated_service,
+};
 use dub_store::Database;
 use dub_worker::{CompositeExecutor, LocalExecutor, Worker};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -129,10 +131,14 @@ impl PairingManager {
             .as_mut()
             .ok_or_else(|| CoreError::Conflict("aktif eşleştirme kodu yok".into()))?;
         if entry.used {
-            return Err(CoreError::Conflict("eşleştirme kodu zaten kullanıldı".into()));
+            return Err(CoreError::Conflict(
+                "eşleştirme kodu zaten kullanıldı".into(),
+            ));
         }
         if now_ms() > entry.expires_at {
-            return Err(CoreError::Conflict("eşleştirme kodunun süresi doldu".into()));
+            return Err(CoreError::Conflict(
+                "eşleştirme kodunun süresi doldu".into(),
+            ));
         }
         entry.attempts += 1;
         if entry.attempts > 5 {
@@ -190,7 +196,8 @@ impl CoordinatorApi for LocalCoordinatorApi {
     }
 
     async fn claim_task(&self, task_id: TaskId, fencing_token: i64) -> Result<bool> {
-        self.coord.claim_for_node(task_id, &self.node_id, fencing_token)
+        self.coord
+            .claim_for_node(task_id, &self.node_id, fencing_token)
     }
 
     async fn report_progress(
@@ -209,7 +216,9 @@ impl CoordinatorApi for LocalCoordinatorApi {
         result: &Value,
         _artifacts: &[ArtifactRef],
     ) -> Result<()> {
-        self.coord.complete_task(task_id, &self.node_id, fencing_token, result.clone()).await
+        self.coord
+            .complete_task(task_id, &self.node_id, fencing_token, result.clone())
+            .await
     }
 
     async fn fail_task(
@@ -219,7 +228,8 @@ impl CoordinatorApi for LocalCoordinatorApi {
         error: &str,
         permanent: bool,
     ) -> Result<()> {
-        self.coord.fail_task(task_id, &self.node_id, fencing_token, error, permanent)
+        self.coord
+            .fail_task(task_id, &self.node_id, fencing_token, error, permanent)
     }
 
     async fn upload_artifact(&self, path: &Path, sha256: &str, kind: &str) -> Result<ArtifactRef> {
@@ -231,7 +241,9 @@ impl CoordinatorApi for LocalCoordinatorApi {
             std::fs::copy(path, &dest)?;
         }
         let size_bytes = std::fs::metadata(&dest)?.len();
-        self.coord.db.register_artifact(sha256, kind, size_bytes, None, &dest.to_string_lossy())?;
+        self.coord
+            .db
+            .register_artifact(sha256, kind, size_bytes, None, &dest.to_string_lossy())?;
         Ok(ArtifactRef {
             sha256: sha256.to_string(),
             kind: kind.to_string(),
@@ -270,6 +282,31 @@ impl CoordinatorHandle {
     }
 }
 
+/// Uygulama açılmadan veritabanını onarmak için kullanılır (worker/sidecar başlatmaz).
+pub fn repair_coordinator_data(data_dir: &Path) -> Result<Vec<dub_core::ProjectId>> {
+    let db_path = data_dir.join("dubstudio.db");
+    let db = Database::open(&db_path)?;
+    let _ = db.recover_erroneous_done_tasks()?;
+    repair_needs_recognition(&db)
+}
+
+/// Eski sürümlerde konuşmacı atanmadan kalmış projeleri yeni tanıma hattıyla yeniden üretir.
+fn repair_needs_recognition(db: &Database) -> Result<Vec<dub_core::ProjectId>> {
+    let projects = db.projects_needing_recognition_repair()?;
+    for project_id in &projects {
+        let tasks = db.list_tasks(Some(*project_id)).unwrap_or_default();
+        if !tasks.iter().any(|t| t.stage == Stage::Asr && t.state == dub_core::TaskState::Done) {
+            continue;
+        }
+        // ASR + diarization yeniden çalışsın; eski aşağı akış görevleri ve tanıma verileri silinsin.
+        let _ = db.delete_tasks_from_stage(*project_id, Stage::Context)?;
+        let _ = db.reset_tasks_from_stage(*project_id, Stage::Asr)?;
+        db.clear_recognition_data(*project_id)?;
+        info!("{project_id}: bozuk tanıma verisi temizlendi, ASR/diarizasyon yeniden planlandı");
+    }
+    Ok(projects)
+}
+
 pub fn build_executor(sidecars_dir: &Path, runtime_dir: &Path) -> Arc<dyn JobExecutor> {
     let sidecars = Arc::new(SidecarManager::new(sidecars_dir, runtime_dir));
     build_executor_with_sidecars(sidecars)
@@ -294,14 +331,26 @@ pub async fn start_coordinator(cfg: DaemonConfig) -> Result<CoordinatorHandle> {
     let db = Arc::new(Database::open(&db_path)?);
     let models = Arc::new(ModelManager::new(db.clone(), &models_dir)?);
     let _ = models.seed_catalog();
+    models.reconcile_node_models(&cfg.node_id)?;
     let _ = models.attach_builtin(&cfg.node_id);
 
     let sidecars = Arc::new(SidecarManager::new(&cfg.sidecars_dir, &runtime_dir));
     let executor = build_executor_with_sidecars(sidecars.clone());
-    let coord = Arc::new(Coordinator::new(db.clone(), cfg.node_id, &work_dir, executor.clone(), models.clone())?);
+    let coord = Arc::new(Coordinator::new(
+        db.clone(),
+        cfg.node_id,
+        &work_dir,
+        executor.clone(),
+        models.clone(),
+    )?);
 
     // Açılışta süresi dolmuş kiraları ve yarım/hatalı görev durumlarını kurtar.
     if let Ok(affected) = db.recover_erroneous_done_tasks() {
+        for pid in affected {
+            let _ = coord.update_progress(pid);
+        }
+    }
+    if let Ok(affected) = repair_needs_recognition(&db) {
         for pid in affected {
             let _ = coord.update_progress(pid);
         }
@@ -312,13 +361,22 @@ pub async fn start_coordinator(cfg: DaemonConfig) -> Result<CoordinatorHandle> {
         }
     }
 
-    let cluster_token = cfg.cluster_token.clone().unwrap_or_else(|| load_or_create_token(&cfg.data_dir));
-    let addr: SocketAddr = cfg.bind_addr.parse()
+    let cluster_token = cfg
+        .cluster_token
+        .clone()
+        .unwrap_or_else(|| load_or_create_token(&cfg.data_dir));
+    let addr: SocketAddr = cfg
+        .bind_addr
+        .parse()
         .map_err(|e| CoreError::InvalidValue(format!("bind_addr: {e}")))?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let grpc_addr = listener.local_addr()?;
     let advertise = if cfg.advertise_addr.ends_with(":0") {
-        format!("{}:{}", cfg.advertise_addr.trim_end_matches(":0"), grpc_addr.port())
+        format!(
+            "{}:{}",
+            cfg.advertise_addr.trim_end_matches(":0"),
+            grpc_addr.port()
+        )
     } else {
         cfg.advertise_addr.clone()
     };
@@ -340,7 +398,13 @@ pub async fn start_coordinator(cfg: DaemonConfig) -> Result<CoordinatorHandle> {
     });
 
     let discovery = if cfg.enable_mdns {
-        match Discovery::publish(cfg.node_id, "coordinator", &cfg.name, grpc_addr.port(), &cluster_token[..cluster_token.len().min(12)]) {
+        match Discovery::publish(
+            cfg.node_id,
+            "coordinator",
+            &cfg.name,
+            grpc_addr.port(),
+            &cluster_token[..cluster_token.len().min(12)],
+        ) {
             Ok(d) => Some(d),
             Err(e) => {
                 warn!("mDNS yayınlanamadı (yerel çalışma devam ediyor): {e}");
@@ -365,13 +429,38 @@ pub async fn start_coordinator(cfg: DaemonConfig) -> Result<CoordinatorHandle> {
         executor,
         probe.clone(),
         &work_dir,
-        cfg.max_concurrent,
+        // The ASR model and diarization stack share a 6 GB laptop GPU here.
+        // Run one local inference task at a time to avoid loading duplicate
+        // model copies and exhausting system or video memory.
+        1,
     )?;
     worker.set_address(Some(advertise));
     let worker_shutdown = shutdown_tx.subscribe();
     tokio::spawn(async move {
         if let Err(e) = worker.run(worker_shutdown).await {
             warn!("yerel çalışan durdu: {e}");
+        }
+    });
+
+    // Keep a small set of Turkish Piper voices ready so recognition can map
+    // each detected speaker to a distinct voice without a setup dialog.
+    let voice_models = [
+        "piper-tr-dfki-medium",
+        "piper-tr-fahrettin-medium",
+        "piper-tr-fettah-medium",
+    ];
+    let voice_db = db.clone();
+    let voice_manager = models.clone();
+    let voice_node = cfg.node_id;
+    tokio::spawn(async move {
+        for model_id in voice_models {
+            let Ok(Some(model)) = voice_db.get_model(model_id) else {
+                warn!("varsayılan ses modeli katalogda yok: {model_id}");
+                continue;
+            };
+            if let Err(error) = voice_manager.download(&model, &voice_node, |_, _| {}).await {
+                warn!("varsayılan Türkçe ses indirilemedi ({model_id}): {error}");
+            }
         }
     });
 
@@ -392,13 +481,17 @@ pub async fn start_coordinator(cfg: DaemonConfig) -> Result<CoordinatorHandle> {
 }
 
 pub async fn start_worker(cfg: DaemonConfig, shutdown: watch::Receiver<bool>) -> Result<()> {
-    let coord_addr = cfg.coordinator_addr.as_deref()
+    let coord_addr = cfg
+        .coordinator_addr
+        .as_deref()
         .ok_or_else(|| CoreError::InvalidValue("coordinator_addr gerekli".into()))?;
     std::fs::create_dir_all(&cfg.data_dir)?;
     let work_dir = cfg.data_dir.join("work");
     let runtime_dir = cfg.data_dir.join("runtime");
 
-    let api = Arc::new(GrpcCoordinator::connect(coord_addr, cfg.node_id, cfg.cluster_token.clone()).await?);
+    let api = Arc::new(
+        GrpcCoordinator::connect(coord_addr, cfg.node_id, cfg.cluster_token.clone()).await?,
+    );
     let executor = build_executor(&cfg.sidecars_dir, &runtime_dir);
     let probe: Arc<dyn HardwareProbe> = Arc::new(SystemProbe::new());
     let mut worker = Worker::new(
@@ -433,13 +526,17 @@ mod tests {
     #[tokio::test]
     async fn single_node_coordinator_starts_and_recovers() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = DaemonConfig::single_node(dir.path().join("data"), dir.path().join("sidecars"));
+        let mut cfg =
+            DaemonConfig::single_node(dir.path().join("data"), dir.path().join("sidecars"));
         cfg.bind_addr = "127.0.0.1:0".into();
         cfg.advertise_addr = "127.0.0.1:0".into();
         cfg.enable_mdns = false;
 
         let handle = start_coordinator(cfg).await.unwrap();
-        let p = handle.coord.create_project("Test Film", "en", "tr", QcMode::Balanced).unwrap();
+        let p = handle
+            .coord
+            .create_project("Test Film", "en", "tr", QcMode::Balanced)
+            .unwrap();
         assert_eq!(p.title, "Test Film");
 
         let pair = handle.issue_pairing_code();

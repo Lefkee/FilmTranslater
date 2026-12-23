@@ -58,6 +58,16 @@ PY
 ## Model Davranışı
 
 - Modeller otomatik indirilmez.
+- LLM işleri için `DUB_LLM_AGENT=auto` varsayılanıyla kurulu `codex` CLI'sı, ardından `opencode` CLI'sı aranır. Agent CLI bulunur ve çağrı başarılı olursa görevi o agent yapar; yoksa, kimlik doğrulaması başarısızsa veya çağrı hata verirse kurulu llama.cpp/Qwen modeli kullanılır.
+- Agent seçimi `DUB_LLM_AGENT=codex`, `DUB_LLM_AGENT=opencode`, `DUB_LLM_AGENT=qwen` ya da `DUB_LLM_AGENT=none` ile sabitlenebilir. `DUB_LLM_AGENT_MODEL` agent'ın varsayılanı yerine kullanılacak model adını, `DUB_LLM_AGENT_TIMEOUT_SECONDS` görev zaman aşımını belirler (varsayılan 180 saniye).
+- Codex ve OpenCode çağrıları etkileşimsiz CLI üzerinden, proje dosyalarına erişmeyen geçici bir çalışma dizininde yapılır. CLI'nin kendi hesabı/sağlayıcı ayarları kullanılır; bu uygulama API anahtarı saklamaz.
+- Bu ayarları masaüstü uygulamasını başlatan ortama vermek gerekir. Örnek:
+
+```bash
+export DUB_LLM_AGENT=auto
+./target/debug/dub-desktop
+```
+
 - Eksik model veya eksik AI kütüphanesi durumunda motor çökmez; yapılandırılmış hata döner:
   - `code: "MODEL_UNAVAILABLE"`
   - Açıklayıcı Türkçe mesaj

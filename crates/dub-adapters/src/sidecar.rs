@@ -1,12 +1,12 @@
 use dub_core::Stage;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
-    process::Stdio,
     collections::HashMap,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -15,10 +15,10 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
     process::{Child, Command},
-    sync::{mpsc, Mutex, oneshot},
+    sync::{Mutex, mpsc, oneshot},
     time::timeout,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum EngineCapability {
@@ -121,7 +121,12 @@ impl RunningSidecar {
         }
         true
     }
-    pub async fn call(&self, method: &str, params: Value, progress: Option<mpsc::UnboundedSender<Value>>) -> Result<Value, SidecarError> {
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        progress: Option<mpsc::UnboundedSender<Value>>,
+    ) -> Result<Value, SidecarError> {
         let id = format!("r{}", self.seq.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id.clone(), tx);
@@ -158,8 +163,16 @@ pub fn unwrap_response(v: Value) -> Result<Value, SidecarError> {
         Some(true) => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
         Some(false) => {
             let err = v.get("error").unwrap_or(&Value::Null);
-            let code = err.get("code").and_then(|c| c.as_str()).unwrap_or("ENGINE_ERROR").to_string();
-            let message = err.get("message").and_then(|m| m.as_str()).unwrap_or("Bilinmeyen motor hatası").to_string();
+            let code = err
+                .get("code")
+                .and_then(|c| c.as_str())
+                .unwrap_or("ENGINE_ERROR")
+                .to_string();
+            let message = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("Bilinmeyen motor hatası")
+                .to_string();
             Err(SidecarError::Engine { code, message })
         }
         None => Ok(v),
@@ -206,6 +219,32 @@ impl SidecarManager {
         None
     }
 
+    pub async fn loaded_models(&self) -> Vec<Value> {
+        let caps = [
+            EngineCapability::Asr,
+            EngineCapability::Diarize,
+            EngineCapability::Separate,
+            EngineCapability::Llm,
+            EngineCapability::Tts,
+            EngineCapability::Enhance,
+            EngineCapability::VideoGen,
+        ];
+        let mut loaded = Vec::new();
+        for cap in caps {
+            let Some(sidecar) = self.get_if_running(cap).await else { continue; };
+            if let Ok(Value::Array(models)) = sidecar.call("loaded_models", json!({}), None).await {
+                loaded.extend(models);
+            }
+        }
+        loaded
+    }
+
+    pub async fn unload_model(&self, cap: EngineCapability, model_id: &str) -> Result<bool, SidecarError> {
+        let Some(sidecar) = self.get_if_running(cap).await else { return Ok(false); };
+        let response = sidecar.call("unload_model", json!({"model_id": model_id}), None).await?;
+        Ok(response.get("unloaded").and_then(Value::as_bool).unwrap_or(false))
+    }
+
     /// Çalışan bir motoru kapatır; bir sonraki çağrıda güncel venv ile yeniden başlatılır.
     pub async fn restart(&self, cap: EngineCapability) {
         if let Some(r) = self.running.lock().await.remove(&cap) {
@@ -226,7 +265,10 @@ impl SidecarManager {
                 .collect()
         };
         for cap in to_stop {
-            info!("VRAM boşaltılıyor: {} yan süreci durduruluyor", cap.as_str());
+            info!(
+                "VRAM boşaltılıyor: {} yan süreci durduruluyor",
+                cap.as_str()
+            );
             self.restart(cap).await;
         }
     }
@@ -252,10 +294,48 @@ impl SidecarManager {
         }
         let script = self.root.join(name).join("main.py");
         if !script.exists() {
-            return Err(SidecarError::Spawn(name.into(), format!("bulunamadı: {}", script.display())));
+            return Err(SidecarError::Spawn(
+                name.into(),
+                format!("bulunamadı: {}", script.display()),
+            ));
         }
         let python = self.python_bin(name);
-        let mut child = Command::new(&python)
+        let mut command = Command::new(&python);
+        // NVIDIA's pip wheels keep CUDA libraries inside the venv instead of
+        // the system loader path. Expose them before Python imports CTranslate2.
+        if name == "asr" {
+            if let Some(venv) = python.parent().and_then(Path::parent) {
+                let lib = venv.join("lib");
+                let site = std::fs::read_dir(&lib).ok().and_then(|dirs| {
+                    dirs.flatten()
+                        .map(|entry| entry.path().join("site-packages"))
+                        .find(|path| path.is_dir())
+                });
+                let cuda_libs = site.map(|site| {
+                    let nvidia = site.join("nvidia");
+                    [nvidia.join("cublas/lib"), nvidia.join("cudnn/lib")]
+                });
+                let existing = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+                let mut paths = std::env::split_paths(&existing).collect::<Vec<_>>();
+                if let Some(cuda_libs) = cuda_libs {
+                    for path in cuda_libs {
+                        if path.exists() && !paths.contains(&path) {
+                            paths.insert(0, path);
+                        }
+                    }
+                }
+                if let Ok(value) = std::env::join_paths(paths) {
+                    command.env("LD_LIBRARY_PATH", value);
+                }
+            }
+        }
+        if let Some(data_dir) = self.runtime_dir.parent() {
+            let hf_home = data_dir.join("models").join("huggingface");
+            command
+                .env("HF_HOME", &hf_home)
+                .env("HF_HUB_CACHE", hf_home.join("hub"));
+        }
+        let mut child = command
             .arg(&script)
             .arg(&socket)
             .stdout(Stdio::piped())
@@ -263,6 +343,29 @@ impl SidecarManager {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| SidecarError::Spawn(name.into(), e.to_string()))?;
+
+        // Motorlar (özellikle llama.cpp) stderr'e çok fazla yazabilir. Boru
+        // doldurulmazsa motor write() içinde bloke olur ve görev sonsuza kadar
+        // "LLM isteği gönderiliyor" durumunda kalır. Bu yüzden stderr'i sürekli
+        // boşaltıyoruz.
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                loop {
+                    match lines.next_line().await {
+                        Ok(Some(line)) if !line.trim().is_empty() => {
+                            debug!("[{name}] {line}");
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(err) => {
+                            warn!("[{name}] stderr okunamadı: {err}");
+                            break;
+                        }
+                    }
+                }
+            });
+        }
 
         // Hazır sinyalini bekle (en fazla 20 sn).
         if let Some(stdout) = child.stdout.take() {
@@ -276,6 +379,23 @@ impl SidecarManager {
                     return Err(SidecarError::NotReady(format!("{name}: {other:?}")));
                 }
             }
+            // stdout da ileride kullanılabilir; hazır satırından sonra da
+            // boşaltmaya devam et ki aynı tıkanma oluşmasın.
+            tokio::spawn(async move {
+                loop {
+                    match lines.next_line().await {
+                        Ok(Some(line)) if !line.trim().is_empty() => {
+                            debug!("[{name}] {line}");
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(err) => {
+                            warn!("[{name}] stdout okunamadı: {err}");
+                            break;
+                        }
+                    }
+                }
+            });
         }
 
         let mut stream = None;
@@ -298,12 +418,10 @@ impl SidecarManager {
             let mut lines = BufReader::new(read).lines();
             loop {
                 match lines.next_line().await {
-                    Ok(Some(line)) => {
-                        match serde_json::from_str::<Value>(&line) {
-                            Ok(msg) => dispatch(msg, &p2, &pr2).await,
-                            Err(e) => warn!("sidecar geçersiz satır: {e}"),
-                        }
-                    }
+                    Ok(Some(line)) => match serde_json::from_str::<Value>(&line) {
+                        Ok(msg) => dispatch(msg, &p2, &pr2).await,
+                        Err(e) => warn!("sidecar geçersiz satır: {e}"),
+                    },
                     Ok(None) => break,
                     Err(e) => {
                         warn!("sidecar okuma hatası: {e}");
@@ -313,7 +431,9 @@ impl SidecarManager {
             }
             alive2.store(false, Ordering::SeqCst);
             for (_, tx) in p2.lock().await.drain() {
-                let _ = tx.send(json!({"ok": false, "error": {"code": "CLOSED", "message": "motor kapandı"}}));
+                let _ = tx.send(
+                    json!({"ok": false, "error": {"code": "CLOSED", "message": "motor kapandı"}}),
+                );
             }
             pr2.lock().await.clear();
         });
@@ -343,7 +463,9 @@ impl SidecarManager {
 
 async fn dispatch(msg: Value, pending: &Arc<Mutex<Pending>>, progress: &Arc<Mutex<ProgressMap>>) {
     if msg.get("type").and_then(|v| v.as_str()) == Some("progress") {
-        let key = msg.get("job_id").and_then(|v| v.as_str())
+        let key = msg
+            .get("job_id")
+            .and_then(|v| v.as_str())
             .or_else(|| msg.get("id").and_then(|v| v.as_str()))
             .map(str::to_string);
         if let Some(key) = key {
@@ -353,7 +475,9 @@ async fn dispatch(msg: Value, pending: &Arc<Mutex<Pending>>, progress: &Arc<Mute
         }
         return;
     }
-    let Some(id) = msg.get("id").and_then(|v| v.as_str()).map(str::to_string) else { return };
+    let Some(id) = msg.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+        return;
+    };
     if let Some(tx) = pending.lock().await.remove(&id) {
         let _ = tx.send(msg.clone());
     }
@@ -372,9 +496,18 @@ mod tests {
 
     #[test]
     fn stage_mapping_covers_all_engines() {
-        assert_eq!(EngineCapability::for_stage(Stage::Asr), Some(EngineCapability::Asr));
-        assert_eq!(EngineCapability::for_stage(Stage::Qc), Some(EngineCapability::Llm));
-        assert_eq!(EngineCapability::for_stage(Stage::Tts), Some(EngineCapability::Tts));
+        assert_eq!(
+            EngineCapability::for_stage(Stage::Asr),
+            Some(EngineCapability::Asr)
+        );
+        assert_eq!(
+            EngineCapability::for_stage(Stage::Qc),
+            Some(EngineCapability::Llm)
+        );
+        assert_eq!(
+            EngineCapability::for_stage(Stage::Tts),
+            Some(EngineCapability::Tts)
+        );
         assert_eq!(EngineCapability::for_stage(Stage::Mux), None);
     }
 

@@ -15,7 +15,8 @@ async fn main() {
             "dubd — Local Dub Studio daemon\n\
              Kullanım: dubd [--role coordinator|worker] [--data-dir PATH] [--sidecars-dir PATH]\n\
                             [--bind ADDR] [--advertise ADDR] [--coordinator ADDR]\n\
-                            [--name NAME] [--token TOKEN] [--max-concurrent N] [--no-mdns]"
+                            [--name NAME] [--token TOKEN] [--max-concurrent N] [--no-mdns]\n\
+                            [--repair-only]"
         );
         return;
     }
@@ -36,6 +37,17 @@ async fn main() {
     let max_concurrent = arg_value(&args, "--max-concurrent")
         .and_then(|s| s.parse().ok())
         .unwrap_or(4);
+
+    if args.iter().any(|a| a == "--repair-only") {
+        match dubd::repair_coordinator_data(&data_dir) {
+            Ok(ids) => println!("Onarılan proje sayısı: {}", ids.len()),
+            Err(e) => {
+                error!("veritabanı onarımı başarısız: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     let cfg = DaemonConfig {
         node_id: load_or_create_node_id(&data_dir),

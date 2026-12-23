@@ -511,13 +511,21 @@ class VideoGenEngine(Engine):
         c0, c1 = _SCENE_PALETTES[scene_idx % len(_SCENE_PALETTES)]
         bg_ppm = out_path.parent / "bg_grad.ppm"
         _write_gradient_ppm(bg_ppm, c0, c1)
-        vf_parts = [f"scale={width}:{height}:flags=bicubic", "setsar=1", "format=yuv420p"]
+        frames = max(1, int(round(dur_s * fps)))
+        zoom_dir = "min(zoom+0.0008,1.15)" if scene_idx % 2 == 0 else "if(lte(zoom,1.0),1.15,max(1.001,zoom-0.0008))"
+        vf_parts = [
+            f"scale={width*2}:{height*2}:force_original_aspect_ratio=increase",
+            f"crop={width*2}:{height*2}",
+            f"zoompan=z='{zoom_dir}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps}",
+            "setsar=1",
+            "format=yuv420p",
+        ]
         if ass_path is not None:
             escaped = str(ass_path).replace("\\", "\\\\").replace(":", "\\:")
             vf_parts.append(f"ass='{escaped}'")
         vf = ",".join(vf_parts)
         args = [
-            "-y", "-loop", "1", "-r", str(fps), "-i", str(bg_ppm),
+            "-y", "-loop", "1", "-i", str(bg_ppm),
             "-vf", vf,
             "-t", f"{dur_s:.3f}",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",

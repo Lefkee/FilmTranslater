@@ -325,14 +325,19 @@ impl Database {
     }
 
     pub fn add_translation_version(&self, translation_id: &str, text: &str, editor: &str, note: Option<&str>) -> dub_core::Result<()> {
+        let now = now_ms();
+        let version_id = format!("tver-{}", uuid::Uuid::now_v7());
         self.with(|c| {
+            // İki ayrı deyim: çoklu SQL içinde paylaşılan ?N indeksleri
+            // rusqlite'da yanlış parametre sayısına yol açıyordu.
             c.execute(
-                "UPDATE translations SET text=?2, updated_at=?4 WHERE id=?1;
-                 INSERT INTO translation_versions(id,translation_id,text,editor,note,created_at)
-                 VALUES(?3,?1,?2,?5,?6,?4)",
-                params![
-                    translation_id, text, format!("tver-{}", uuid::Uuid::now_v7()), now_ms(), editor, note
-                ],
+                "UPDATE translations SET text=?1, updated_at=?2 WHERE id=?3",
+                params![text, now, translation_id],
+            )?;
+            c.execute(
+                "INSERT INTO translation_versions(id,translation_id,text,editor,note,created_at)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![version_id, translation_id, text, editor, note, now],
             )?;
             Ok(())
         })

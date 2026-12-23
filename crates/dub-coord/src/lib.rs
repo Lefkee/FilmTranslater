@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::broadcast;
 use tracing::{info, warn};
@@ -25,6 +25,24 @@ struct LiveTaskProgress {
     total_units: i64,
     note: String,
     updated_at: i64,
+}
+
+pub fn local_cuda_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            // Some Linux desktop installations have an NVIDIA utility on
+            // PATH even though no driver/device is available to CUDA.
+            return Path::new("/dev/nvidia0").exists() || Path::new("/dev/nvidiactl").exists();
+        }
+        #[cfg(not(target_os = "linux"))]
+        std::process::Command::new("nvidia-smi")
+            .arg("-L")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    })
 }
 
 pub struct Coordinator {
@@ -177,19 +195,46 @@ impl Coordinator {
     /// Belirli bir düğüme verilebilecek görevleri döndürür (seçim koordinatörde yapılır).
     pub fn assign_for_node(&self, node_id: &NodeId, limit: i64) -> Result<Vec<Value>> {
         self.tick()?;
-        let ready = self.db.list_ready_tasks(limit.saturating_mul(8).max(16))?;
         let mut assigned = Vec::new();
-        for task in ready {
-            if assigned.len() as i64 >= limit { break; }
-            if !self.stage_prerequisites_complete(&task)? { continue; }
-            if !self.pipeline.is_operation_allowed(&task)? { continue; }
-            if matches!(task.stage, Stage::MediaProbe | Stage::SyncMix | Stage::Mux) && *node_id != self.node_id {
-                continue; // medya dosyaları koordinatörde
+        let mut scan_limit = limit.saturating_mul(8).max(16);
+        loop {
+            let ready = self.db.list_ready_tasks(scan_limit)?;
+            for task in &ready {
+                if assigned.len() as i64 >= limit { break; }
+                let task_id = task.id.to_string();
+                if assigned.iter().any(|item: &Value| item.get("id").and_then(Value::as_str) == Some(task_id.as_str())) {
+                    continue;
+                }
+                if !self.stage_prerequisites_complete(task)? { continue; }
+                if !self.pipeline.is_operation_allowed(task)? { continue; }
+                if matches!(task.stage, Stage::MediaProbe | Stage::SyncMix | Stage::Mux) && *node_id != self.node_id {
+                    continue; // medya dosyaları koordinatörde
+                }
+                let cands = self.candidates(task)?;
+                // ASR and diarization engines can run on CPU. On the local node,
+                // don't leave their jobs queued forever when no NVIDIA GPU or VRAM
+                // telemetry is available; the sidecars already select a CPU path.
+                let local_gpu_missing = !local_cuda_available();
+                let cpu_fallback_stage = *node_id == self.node_id
+                    && local_gpu_missing
+                    && matches!(task.stage, Stage::Asr | Stage::Diarize | Stage::Tts);
+                if cpu_fallback_stage && !assigned.is_empty() {
+                    break;
+                }
+                let mut schedulable_task = task.clone();
+                if cpu_fallback_stage {
+                    schedulable_task.required_caps.retain(|cap| cap != "gpu");
+                    schedulable_task.min_vram_mb = 0;
+                }
+                let concurrency = if cpu_fallback_stage { 1 } else { self.default_concurrency };
+                let Some(idx) = choose(&cands, &schedulable_task, &self.weights, concurrency) else { continue };
+                if cands[idx].node.id != *node_id { continue; }
+                assigned.push(self.enrich_params(schedulable_task, node_id)?);
             }
-            let cands = self.candidates(&task)?;
-            let Some(idx) = choose(&cands, &task, &self.weights, self.default_concurrency) else { continue };
-            if cands[idx].node.id != *node_id { continue; }
-            assigned.push(self.enrich_params(task, node_id)?);
+            if assigned.len() as i64 >= limit || (ready.len() as i64) < scan_limit || scan_limit >= 65_536 {
+                break;
+            }
+            scan_limit = scan_limit.saturating_mul(2).min(65_536);
         }
         Ok(assigned)
     }
@@ -242,6 +287,19 @@ impl Coordinator {
                         o.insert("speaker_wav".into(), json!(sample));
                         o.insert("voice_id".into(), json!(voice_id));
                         o.insert("consent_confirmed".into(), json!(consent));
+                        // A character's voice is a concrete Piper model id.
+                        // Use it only after its local ONNX file is installed.
+                        if let Some(voice_model) = voice_id.as_deref() {
+                            if let Some((_, state, Some(path))) = self.db.models_for_node(node_id)?
+                                .into_iter()
+                                .find(|(id, _, _)| id == voice_model)
+                            {
+                                if state == "installed" && Path::new(&path).is_file() {
+                                    o.insert("model_id".into(), json!(voice_model));
+                                    o.insert("model_path".into(), json!(path));
+                                }
+                            }
+                        }
                         if let Some(obj) = params.as_object() {
                             for (k, v) in obj { o.insert(k.clone(), v.clone()); }
                         }
@@ -355,9 +413,35 @@ impl Coordinator {
                 .find(|c| c.capability == cap)
                 .and_then(|c| c.model_overrides.get(cap))
                 .cloned();
-            let chosen_id = stage_override.or(cap_override).or_else(|| {
+            let models = self.db.list_models().unwrap_or_default();
+            let node_models = self.db.models_for_node(node_id).unwrap_or_default();
+            let available = |id: &str| {
+                let Some(model) = models.iter().find(|model| model.id == id) else { return false; };
+                if model.source_url.as_deref().unwrap_or("").is_empty() {
+                    // Kaynak URL'si olmayan katalog kayıtları (ör. demucs-htdemucs-ft)
+                    // düğümde kurulu değilse seçilmemeli; aksi halde motor bilinmeyen
+                    // bir model adıyla çağrılır ve tüm hat durur.
+                    return node_models.iter().any(|(installed_id, state, _)| {
+                        installed_id == id && state == "installed"
+                    });
+                }
+                node_models.iter().any(|(installed_id, state, path)| {
+                    installed_id == id
+                        && state == "installed"
+                        && path.as_deref().is_some_and(|path| Path::new(path).is_file())
+                })
+            };
+            let installed_default = models.iter().find(|model| {
+                model.capability == cap && available(&model.id)
+            }).map(|model| model.id.clone());
+            let chosen_id = stage_override.filter(|id| available(id))
+                .or_else(|| cap_override.filter(|id| available(id)))
+                .or(installed_default)
+                .or_else(|| {
                 self.db.list_models().ok()?.into_iter()
-                    .find(|m| m.capability == cap && dub_models::ModelManager::is_trusted(m))
+                    .find(|m| m.capability == cap
+                        && dub_models::ModelManager::is_trusted(m)
+                        && m.min_vram_mb <= 4096)
                     .map(|m| m.id)
             });
             if let Some(mid) = chosen_id {
@@ -793,7 +877,7 @@ impl Coordinator {
                     return Err(CoreError::InvalidValue("Senaryo en fazla 12.000 karakter olabilir.".into()));
                 }
                 let model_id = payload.get("model_id").and_then(|v| v.as_str())
-                    .unwrap_or("videogen-diffusers-sdxl-turbo");
+                    .unwrap_or("videogen-cinematic-ffmpeg");
                 let model = self.db.get_model(model_id)?
                     .ok_or_else(|| CoreError::NotFound(format!("video modeli {model_id}")))?;
                 if model.capability != "videogen" {
@@ -1095,6 +1179,67 @@ impl Coordinator {
                 self.db.set_project_status(id, ProjectStatus::Processing)?;
                 self.update_progress(id)?;
                 Ok(json!({"reset": count}))
+            }
+            "set_speaker_count" => {
+                // Kullanıcı konuşmacı sayısını düzelttiğinde ayrıştırmayı yeni sayıyla yeniden planla.
+                let id = ProjectId::parse(payload.get("project_id").and_then(|v| v.as_str()).unwrap_or(""))
+                    .map_err(|_| CoreError::InvalidValue("project_id".into()))?;
+                let count = payload.get("speaker_count").and_then(|v| v.as_i64())
+                    .ok_or_else(|| CoreError::InvalidValue("speaker_count".into()))?;
+                if !(0..=20).contains(&count) {
+                    return Err(CoreError::InvalidValue("Konuşmacı sayısı 0-20 aralığında olmalı.".into()));
+                }
+                let mut p = self.db.get_project(id)?
+                    .ok_or_else(|| CoreError::NotFound("proje".into()))?;
+                if !p.settings.is_object() { p.settings = json!({}); }
+                if count > 0 {
+                    p.settings.as_object_mut().unwrap().insert("speaker_count".into(), json!(count));
+                } else {
+                    p.settings.as_object_mut().unwrap().remove("speaker_count");
+                }
+                self.db.update_project(&p)?;
+                Ok(json!({"speaker_count": count}))
+            }
+            "rerun_diarization" => {
+                // ASR sonuçlarını koru; kişi ayrımını ve ona bağlı her şeyi yeniden üret.
+                let id = ProjectId::parse(payload.get("project_id").and_then(|v| v.as_str()).unwrap_or(""))
+                    .map_err(|_| CoreError::InvalidValue("project_id".into()))?;
+                if let Some(count) = payload.get("speaker_count").and_then(|v| v.as_i64()) {
+                    if !(0..=20).contains(&count) {
+                        return Err(CoreError::InvalidValue("Konuşmacı sayısı 0-20 aralığında olmalı.".into()));
+                    }
+                    let mut p = self.db.get_project(id)?
+                        .ok_or_else(|| CoreError::NotFound("proje".into()))?;
+                    if !p.settings.is_object() { p.settings = json!({}); }
+                    if count > 0 {
+                        p.settings.as_object_mut().unwrap().insert("speaker_count".into(), json!(count));
+                    } else {
+                        p.settings.as_object_mut().unwrap().remove("speaker_count");
+                    }
+                    self.db.update_project(&p)?;
+                }
+                let p = self.db.get_project(id)?.ok_or_else(|| CoreError::NotFound("proje".into()))?;
+                // Bekleyen diyarizasyon görevlerine güncel konuşmacı sayısını yaz.
+                for task in self.db.list_tasks(Some(id))? {
+                    if task.stage != Stage::Diarize || matches!(task.state, TaskState::Superseded | TaskState::Cancelled) { continue; }
+                    let mut params = task.params.clone();
+                    let obj = params.as_object_mut().unwrap();
+                    obj.remove("min_speakers");
+                    obj.remove("max_speakers");
+                    if let Some(count) = p.settings.get("speaker_count").and_then(|v| v.as_i64()) {
+                        if count > 0 {
+                            obj.insert("min_speakers".into(), json!(count));
+                            obj.insert("max_speakers".into(), json!(count));
+                        }
+                    }
+                    let key = dub_pipeline::idempotency_key(task.stage, &task.unit_key, &params, &task.input_artifacts);
+                    self.db.update_task_params(task.id, &params, &key)?;
+                }
+                let reset = self.db.reset_tasks_from_stage(id, Stage::Diarize)?;
+                self.db.clear_recognition_data(id)?;
+                self.db.set_project_status(id, ProjectStatus::Processing)?;
+                self.update_progress(id)?;
+                Ok(json!({"reset": reset}))
             }
             "delete_project" => {
                 let id = ProjectId::parse(payload.get("project_id").and_then(|v| v.as_str()).unwrap_or(""))

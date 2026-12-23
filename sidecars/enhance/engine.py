@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -113,7 +114,8 @@ class EnhanceEngine(Engine):
                 if '"input_i"' in block:
                     try:
                         obj = json.loads(block)
-                        return float(obj.get("input_i"))
+                        value = float(obj.get("input_i"))
+                        return value if math.isfinite(value) else None
                     except Exception:
                         continue
             return None
@@ -124,11 +126,13 @@ class EnhanceEngine(Engine):
                 try:
                     obj = json.loads(block)
                     val = obj.get("input_i")
-                    return float(val) if val is not None else None
+                    value = float(val) if val is not None else None
+                    return value if value is not None and math.isfinite(value) else None
                 except Exception:
                     pass
         try:
-            return float(m.group(1))
+            value = float(m.group(1))
+            return value if math.isfinite(value) else None
         except Exception:
             return None
 
